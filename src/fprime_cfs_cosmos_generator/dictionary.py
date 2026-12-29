@@ -21,6 +21,7 @@ from fprime_gds.common.models.dictionaries import Dictionaries
 from fprime_gds.common.models.serialize.enum_type import EnumType
 from fprime_gds.common.templates.ch_template import ChTemplate
 from fprime_gds.common.templates.cmd_template import CmdTemplate
+from fprime_gds.common.templates.event_template import EventTemplate
 from fprime_gds.common.templates.pkt_template import PktTemplate
 from fprime_gds.common.utils.config_manager import ConfigManager
 
@@ -57,6 +58,7 @@ class WireLayout:
     descriptor_bits: int
     opcode_bits: int
     channel_id_bits: int
+    event_id_bits: int
     packet_id_bits: int
     string_length_bits: int
     time_base_bits: int
@@ -172,6 +174,7 @@ class FprimeDictionary:
             descriptor_bits=_type_bits(config, "FwPacketDescriptorType"),
             opcode_bits=_type_bits(config, "FwOpcodeType"),
             channel_id_bits=_type_bits(config, "FwChanIdType"),
+            event_id_bits=_type_bits(config, "FwEventIdType"),
             packet_id_bits=_type_bits(config, "FwTlmPacketizeIdType"),
             string_length_bits=_type_bits(config, "FwSizeStoreType"),
             time_base_bits=_type_bits(config, TIME_BASE_ENUM),
@@ -197,6 +200,10 @@ class FprimeDictionary:
     @property
     def channels(self) -> list[ChTemplate]:
         return list(self.dictionaries.channel_id.values())
+
+    @property
+    def events(self) -> list[EventTemplate]:
+        return list(self.dictionaries.event_id.values())
 
     @property
     def packets(self) -> list[PktTemplate]:

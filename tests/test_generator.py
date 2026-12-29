@@ -451,3 +451,79 @@ def test_reserved_manifest_rejects_the_events_mid(dictionary, tmp_path):
     manifest.write_text(json.dumps({"target": "OTHER", "message_ids": {"command": "0x0802"}}))
     with pytest.raises(generator.GeneratorError, match="0x0802 \\(events\\)"):
         generator.write_bundle(app, tmp_path / "out", "channelizer", "AP", reserved_manifests=(manifest,))
+
+
+def _packet_block(telemetry, name):
+    return telemetry[telemetry.index(f"TELEMETRY <%= @APP_PREFIX_STR %> {name} ") :].split("\n\n")[0].splitlines()
+
+
+@pytest.mark.parametrize("source", generator.TELEMETRY_SOURCES)
+def test_decode_events_emits_one_subpacket_per_dictionary_event(dictionary, tmp_path, source):
+    app = cfs.cfs_app(dictionary)
+    plain = generator.write_bundle(app, tmp_path / "plain", source, "AP").directory
+    root = generator.write_bundle(app, tmp_path, source, "AP", decode_events=True).directory
+    telemetry = (root / "targets/AP/cmd_tlm/fprime_tlm.txt").read_text()
+    undecoded = _telemetry_names((plain / "targets/AP/cmd_tlm/fprime_tlm.txt").read_text())
+    names = {f"{name}_EVENT" if name in undecoded else name for name in map(emit.full_name, dictionary.events)}
+    assert _telemetry_names(telemetry) == undecoded | names
+    assert len(names) == len(dictionary.events)
+    parent = _packet_block(telemetry, "FPRIME_EVENTS")
+    assert parent[-2] == "  SUBPACKETIZER fprime_subpacketizer.rb"
+    assert parent[-1].startswith("  APPEND_ITEM RECORD 0 BLOCK ")  # the fprime-cosmos transport still reads it
+    manifest = json.loads((root / "manifest.json").read_text())
+    assert manifest["decoded_events"] is True
+    assert manifest["telemetry_mode"] == "flat"
+    assert manifest["minimum_cosmos_version"] == "6.10.0"
+    for name in ("fprime_subpacketizer.rb", "fprime_event_message_conversion.rb"):
+        assert f"lib/{name}" in manifest["shared_files"]
+        assert (root / "lib" / name).exists()
+
+
+def test_decoded_event_carries_name_severity_time_arguments_and_message(dictionary, tmp_path):
+    root = generator.write_bundle(cfs.cfs_app(dictionary), tmp_path, "packetizer", "AP", decode_events=True).directory
+    event = next(event for event in dictionary.events if event.get_name() == "NoOpStringReceived")
+    block = _packet_block((root / "targets/AP/cmd_tlm/fprime_tlm.txt").read_text(), emit.full_name(event))
+    assert block[1] == "  SUBPACKET"
+    assert block[2].startswith(f"  APPEND_ID_ITEM FPRIME_EVENT_ID 32 UINT {event.get_id()} ")
+    assert "      'CfsCore.cmdDisp.NoOpStringReceived'" in block
+    assert "      'ACTIVITY_HI'" in block
+    order = [line.split()[1] for line in block if line.startswith("  APPEND_ITEM ")]
+    assert order == [*emit.TIME_ITEMS, "message_LENGTH", "message"]
+    assert "    VARIABLE_BIT_SIZE message_LENGTH 8 0" in block
+    assert block[-1] == (
+        '    READ_CONVERSION fprime_event_message_conversion.rb "Received a NO-OP string=%s" "message"'
+    )
+
+
+@pytest.mark.parametrize(
+    "format_str, count, expected",
+    [
+        ("Opcode 0x{:x} to port {}", 2, "Opcode 0x%x to port %s"),
+        ("{}", 1, "%s"),
+        ("char {:c} at 50%", 1, "char %s at 50%%"),
+        ("", 2, "%s, %s"),
+        ("", 0, ""),
+    ],
+)
+def test_event_message_format(format_str, count, expected):
+    assert emit._message_format(format_str, count) == expected
+
+
+def test_event_named_like_a_channel_gets_a_suffix(dictionary, tmp_path):
+    app = cfs.cfs_app(dictionary)
+    event = dictionary.events[0]
+    packets = generator._event_packets(app, {emit.full_name(event).upper()})
+    assert packets[0][0].split()[4] == f"{emit.full_name(event)}_EVENT"
+    assert packets[1][0].split()[4] == emit.full_name(dictionary.events[1])
+
+
+def test_decode_events_without_an_events_mid_changes_nothing(dictionary, tmp_path):
+    with (
+        patch.object(dictionary, "apids", {k: v for k, v in dictionary.apids.items() if k != "FW_PACKET_LOG"}),
+        pytest.warns(UserWarning, match="FPRIME_EVENTS is not generated"),
+    ):
+        app = cfs.cfs_app(dictionary)
+    root = generator.write_bundle(app, tmp_path, "packetizer", "AP", decode_events=True).directory
+    manifest = json.loads((root / "manifest.json").read_text())
+    assert manifest["decoded_events"] is False
+    assert manifest["shared_files"] == ["lib/protocol_ccsds_checksum_compat.rb"]

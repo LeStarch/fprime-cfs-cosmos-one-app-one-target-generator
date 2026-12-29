@@ -12,6 +12,7 @@ from collections.abc import Iterable
 
 from fprime_gds.common.templates.ch_template import ChTemplate
 from fprime_gds.common.templates.cmd_template import CmdTemplate
+from fprime_gds.common.templates.event_template import EventTemplate
 from fprime_gds.common.templates.pkt_template import PktTemplate
 
 from .dictionary import (
@@ -31,6 +32,11 @@ DESCRIPTOR_ITEM = "FPRIME_DESCRIPTOR"
 OPCODE_ITEM = "FPRIME_OPCODE"
 CHANNEL_ID_ITEM = "FPRIME_CHANNEL_ID"
 PACKET_ID_ITEM = "FPRIME_PACKET_ID"
+EVENT_ID_ITEM = "FPRIME_EVENT_ID"
+EVENT_NAME_ITEM = "FPRIME_EVENT_NAME"
+SEVERITY_ITEM = "FPRIME_SEVERITY"
+MESSAGE_ITEM = "FPRIME_MESSAGE"
+MESSAGE_CONVERSION = "fprime_event_message_conversion.rb"
 TIME_ITEMS = ("FPRIME_TIME_BASE", "FPRIME_TIME_CONTEXT", "FPRIME_TIME_SECONDS", "FPRIME_TIME_USECONDS")
 # Not named PACKET_TIME on purpose: F Prime time is only Unix time for TB_WORKSTATION_TIME, so COSMOS keeps
 # stamping packets with the received time and the F Prime time is available as a separate item.
@@ -100,7 +106,7 @@ def printf_format(format_str: str | None) -> str | None:
     return None if result == "%s" else result
 
 
-def full_name(template: CmdTemplate | ChTemplate | PktTemplate) -> str:
+def full_name(template: CmdTemplate | ChTemplate | EventTemplate | PktTemplate) -> str:
     if isinstance(template, PktTemplate):
         return identifier(template.get_name())
     return identifier(template.get_full_name())
@@ -236,6 +242,46 @@ def emit_channel(channel: ChTemplate, layout: WireLayout, time_conversion: str =
     lines.extend(_item_lines(channel_id, channel.get_id()))
     lines.extend(_time_items(layout, time_conversion))
     lines.extend(_value_items(channel.get_name(), channel, layout))
+    return lines
+
+
+def _constant_item(name: str, value: str, description: str) -> list[str]:
+    """A derived string item that always reads `value`"""
+    return [
+        f"  ITEM {name} 0 0 DERIVED {quote(description)}",
+        "    GENERIC_READ_CONVERSION_START STRING 0",
+        f"      '{identifier(value)}'",
+        "    GENERIC_READ_CONVERSION_END",
+    ]
+
+
+def _message_format(format_str: str, argument_count: int) -> str:
+    """The event's format string for Ruby's `format`; specs Ruby cannot express fall back to the plain value"""
+    if not format_str:
+        return ", ".join(["%s"] * argument_count)
+    return printf_format(format_str) or printf_format(re.sub(r"\{:[^{}]*\}", "{}", format_str)) or "%s"
+
+
+def emit_event(event: EventTemplate, layout: WireLayout, time_conversion: str = TIME_CONVERSION) -> list[str]:
+    """One F Prime event record as a subpacket: id, time, arguments, plus the name, severity and message text"""
+    lines = [f"TELEMETRY {TARGET} {full_name(event)} BIG_ENDIAN {quote(event.get_description())}", "  SUBPACKET"]
+    event_id = CosmosItem(
+        EVENT_ID_ITEM, layout.event_id_bits, "UINT", "F Prime event identifier", fprime_type="FwEventIdType"
+    )
+    lines.extend(_item_lines(event_id, event.get_id()))
+    lines.extend(_time_items(layout, time_conversion))
+    lines.extend(_constant_item(EVENT_NAME_ITEM, full_name(event), "F Prime event name"))
+    lines.extend(_constant_item(SEVERITY_ITEM, event.get_severity().name, "F Prime event severity"))
+    arguments = []
+    for arg_name, arg_description, arg_type in event.get_args():
+        items = flatten(arg_name, arg_type, layout, arg_description or "")
+        for item in items:
+            lines.extend(_item_lines(item))
+        lengths = {item.length_item for item in items}
+        arguments.append(",".join(identifier(item.name) for item in items if item.name not in lengths))
+    message = [_message_format(event.get_format_str(), len(arguments)), *arguments]
+    lines.append(f"  ITEM {MESSAGE_ITEM} 0 0 DERIVED {quote('F Prime event message')}")
+    lines.append(f"    READ_CONVERSION {MESSAGE_CONVERSION} {' '.join(quote(text) for text in message)}")
     return lines
 
 

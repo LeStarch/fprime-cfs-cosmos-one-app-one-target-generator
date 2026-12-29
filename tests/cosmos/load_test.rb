@@ -106,6 +106,36 @@ else
   puts 'SKIP events: manifest has no events MID (no FW_PACKET_LOG in the dictionary, or a pre-FPRIME_EVENTS bundle)'
 end
 
+# --- telemetry: decoded events (--decode-events): the subpacketizer adds the event's own packet to FPRIME_EVENTS
+if JSON.parse(File.read("#{bundle}/manifest.json"))['decoded_events']
+  OpenC3::System.define_singleton_method(:telemetry) { tlm }
+  event_packet = lambda do |name, arguments|
+    event_id = tlm.packet(target, name).id_items.find { |item| item.name == 'FPRIME_EVENT_ID' }.id_value
+    record = [event_id].pack('N') + [2, 0, 1_700_000_000, 250_000].pack('nCNN') + arguments
+    parent = identify(tlm, target, cfs_hdr(Integer(events_mid)) + [2].pack('n') + record)
+    raise 'event not identified' unless parent&.packet_name == 'FPRIME_EVENTS'
+
+    decoded, kept = parent.subpacketize
+    raise "#{name} decoded as #{decoded.packet_name}" unless decoded.packet_name == name.upcase
+    raise 'FPRIME_EVENTS not kept' unless kept.packet_name == 'FPRIME_EVENTS' && kept.read('RECORD') == record
+
+    puts "event #{decoded.read('FPRIME_EVENT_NAME')} #{decoded.read('FPRIME_SEVERITY')} #{decoded.read('FPRIME_TIME')}: #{decoded.read('FPRIME_MESSAGE')}"
+    raise 'event time wrong' unless decoded.read('FPRIME_TIME').to_f.round(3) == 1_700_000_000.25
+    decoded
+  end
+  event = event_packet.call('CfsCore.cmdDisp.OpCodeDispatched', [0x1001, 7].pack('Nl>'))
+  raise 'event arguments wrong' unless event.read('port') == 7 && event.read('FPRIME_SEVERITY') == 'COMMAND'
+  raise 'event message wrong' unless event.read('FPRIME_MESSAGE') == 'Opcode 0x1001 dispatched to port 7'
+  length_bits = tlm.packet(target, 'CfsCore.cmdDisp.NoOpStringReceived').get_item('message_LENGTH').bit_size
+  string = ->(length, text) { [length].pack('Q>')[-(length_bits / 8)..] + text }
+  event = event_packet.call('CfsCore.cmdDisp.NoOpStringReceived', string.call(5, 'hello'))
+  raise 'string event wrong' unless event.read('message') == 'hello' && event.read('FPRIME_MESSAGE').end_with?('string=hello')
+  # a truncated record must not cost the transport its FPRIME_EVENTS packet
+  parent = tlm.packet(target, 'FPRIME_EVENTS').clone
+  parent.buffer = cfs_hdr(Integer(events_mid)) + [2].pack('n') + event.buffer[0..-3]
+  raise 'truncated event record lost FPRIME_EVENTS' unless parent.subpacketize.map(&:packet_name) == ['FPRIME_EVENTS']
+end
+
 # A bundle defines the telemetry of one source: packets (TlmPacketizer) or channels (TlmChan), never both
 source = JSON.parse(File.read("#{bundle}/manifest.json"))['telemetry_source']
 puts "telemetry source: #{source}"

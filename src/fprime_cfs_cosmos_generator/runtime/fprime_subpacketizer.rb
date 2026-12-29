@@ -7,7 +7,8 @@ module OpenC3
   class FprimeSubpacketizer < Subpacketizer
     PARENTS = {
       'FPRIME_CHANNELS' => ['CHANNELS', 'FPRIME_CHANNEL_ID'],
-      'FPRIME_PACKETS' => ['PACKET', 'FPRIME_PACKET_ID']
+      'FPRIME_PACKETS' => ['PACKET', 'FPRIME_PACKET_ID'],
+      'FPRIME_EVENTS' => ['RECORD', 'FPRIME_EVENT_ID']
     }.freeze
 
     def call(packet)
@@ -27,8 +28,13 @@ module OpenC3
           break
         end
         subpacket = subpacket.clone
-        subpacket.buffer = data
-        length = record_length(subpacket)
+        begin
+          subpacket.buffer = data
+          length = record_length(subpacket)
+        rescue StandardError => e
+          Logger.warn("#{packet.target_name} #{packet.packet_name}: malformed #{subpacket.packet_name} record: #{e.message}")
+          break
+        end
         subpacket.buffer = data[0, length]
         subpacket.received_time = packet.received_time
         packets << subpacket

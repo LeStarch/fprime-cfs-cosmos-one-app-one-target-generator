@@ -273,6 +273,14 @@ id, are dropped there). Without this packet nasa's ID-less file packets (`TA_AFF
 the event packets. The packet is omitted with a warning on stderr (the manifest then has no `events` message id) when
 `ComCfg.Apid` or the packet-type enumeration has no `FW_PACKET_LOG`.
 
+**`--decode-events`** (COSMOS 6.10.0 or newer, both telemetry modes and sources) makes COSMOS decode the events too:
+`FPRIME_EVENTS` gets a `SUBPACKETIZER`, and the bundle defines one `SUBPACKET` per dictionary event, named like the event
+(`CfsCore.cmdDisp.OpCodeDispatched`; `<name>_EVENT` when a channel or packet has that name). Each holds
+`FPRIME_EVENT_NAME`, `FPRIME_SEVERITY`, `FPRIME_TIME`, one item per event argument (flattened like telemetry values) and
+`FPRIME_MESSAGE`, the event's format string with the arguments filled in. `FPRIME_EVENTS` and its `RECORD` stay as
+described above, so the fprime-cosmos transport is unaffected. A record with an event id that is not in the dictionary
+appears only in `FPRIME_EVENTS`, with a warning in the COSMOS log. The manifest records the option as `decoded_events`.
+
 `manifest.json` `message_ids` lists `command`, `packetized_telemetry` (packetizer) or `channelized_telemetry`
 (channelizer), and `events` (only when `FPRIME_EVENTS` is generated); `lib/fprime_<target>_msg_id.rb` (lower-cased target name) holds the same values as
 `CMD_MID`, `PACKETS_TLM_MID` or `CHANNELS_TLM_MID`, and `EVENTS_TLM_MID`. The merge's cross-bundle collision check and
