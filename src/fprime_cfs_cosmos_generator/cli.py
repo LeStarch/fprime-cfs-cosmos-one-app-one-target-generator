@@ -36,6 +36,12 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Emit SUBPACKETIZER/SUBPACKET telemetry (COSMOS 6.10+); default is flat packets for every COSMOS 6.x",
     )
+    result.add_argument(
+        "--decode-events",
+        action="store_true",
+        help="Also emit one packet per F Prime event (name, severity, time, arguments, message) that COSMOS decodes "
+        "from FPRIME_EVENTS (COSMOS 6.10+)",
+    )
     return result
 
 
@@ -52,6 +58,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             arguments.packet_set_name,
             tuple(arguments.reserved_manifest),
             arguments.subpacketizer,
+            arguments.decode_events,
         )
     except (DictionaryError, GeneratorError, OSError, ValueError) as error:
         print(f"[ERROR] {error}", file=sys.stderr)

@@ -16,6 +16,7 @@ from .dictionary import FprimeDictionary
 RUNTIME = resources.files("fprime_cfs_cosmos_generator") / "runtime"
 TARGET_NAME = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
 SUBPACKETIZER = "fprime_subpacketizer.rb"
+EVENT_MESSAGE = emit.MESSAGE_CONVERSION
 CHECKSUM_PROTOCOL = "protocol_ccsds_checksum_compat.rb"
 CHANNEL_SPLITTER = "protocol_fprime_channel_splitter.rb"
 COMMANDS_FILE = "fprime_cmd.txt"
@@ -165,20 +166,38 @@ def _telemetry_channel(channel, app: cfs.CfsApp, subpacketizer: bool) -> list[st
     )
 
 
-def _events_packet(app: cfs.CfsApp) -> list[str]:
+def _events_packet(app: cfs.CfsApp, decode_events: bool = False) -> list[str]:
     """The F Prime event record (id, time, arguments) as one opaque block, identified by the events MID and the log
     descriptor; the fprime-gds event decoder (through the fprime-cosmos ``cosmos`` data transport) receives it
     byte-for-byte, so no event text is reconstructed in COSMOS. Without it nasa's ID-less file packets swallow the
-    event packets."""
+    event packets. With ``decode_events`` (COSMOS 6.10+) the subpacketizer additionally resolves the record into the
+    event's own packet (`_event_packets`); this packet, and so the transport's view of it, stays the same."""
     layout = app.dictionary.layout
     if layout.log_descriptor is None:
         raise GeneratorError(f"{app.name}: events_mid is set but the packet-type enumeration has no FW_PACKET_LOG")
     description = "F Prime event record (opaque; decoded by fprime-gds)"
+    if decode_events:
+        description = "F Prime event record (decoded in the packet named after the event)"
     record_description = emit.quote("Event id, time and arguments as serialized by F Prime")
     lines = _telemetry_header(EVENTS_PACKET, "EVENTS_TLM_MID_STR", description)
     lines.extend(_big_endian(emit._item_lines(emit._descriptor_item(layout), layout.log_descriptor)))
+    if decode_events:
+        lines.append(f"  SUBPACKETIZER {SUBPACKETIZER}")
     lines.append(f"  APPEND_ITEM {EVENT_RECORD_ITEM} 0 BLOCK {record_description}")
     return lines
+
+
+def _event_packets(app: cfs.CfsApp, telemetry_names: set[str]) -> list[list[str]]:
+    """One SUBPACKET per dictionary event. An F Prime component may give an event and a channel the same name, which
+    would be one COSMOS packet: the event is then named <name>_EVENT."""
+    packets = []
+    for event in app.dictionary.events:
+        name = emit.full_name(event)
+        if name.upper() in telemetry_names:
+            name = f"{name}_EVENT"
+        body = _big_endian(emit.emit_event(event, app.dictionary.layout, cfs.TIME_CONVERSION)[1:])
+        packets.append(_telemetry_header(name, "EVENTS_TLM_MID_STR", event.get_description())[:1] + body)
+    return packets
 
 
 def _check_source(telemetry_source: str) -> bool:
@@ -188,7 +207,9 @@ def _check_source(telemetry_source: str) -> bool:
     return telemetry_source == CHANNELIZER
 
 
-def emit_telemetry(app: cfs.CfsApp, target_name: str, telemetry_source: str, subpacketizer: bool = False) -> str:
+def emit_telemetry(
+    app: cfs.CfsApp, target_name: str, telemetry_source: str, subpacketizer: bool = False, decode_events: bool = False
+) -> str:
     """Flat mode (default) works on every COSMOS 6.x; subpacketizer mode needs COSMOS 6.10+ (SUBPACKET keyword)"""
     channelized = _check_source(telemetry_source)
     if channelized:
@@ -203,7 +224,11 @@ def emit_telemetry(app: cfs.CfsApp, target_name: str, telemetry_source: str, sub
         # first for readability only: the target is in unique-id mode (target.txt), so every packet's identify? runs
         # whatever the order and no other packet of this target carries the events MID. The order that matters is the
         # cross-target MAP_TARGET order the merge emits so that nasa's ID-less catch-all comes last.
-        blocks.append("\n".join(_events_packet(app)))
+        blocks.append("\n".join(_events_packet(app, decode_events)))
+        if decode_events:
+            templates = app.dictionary.channels if channelized else app.dictionary.packets
+            names = {emit.full_name(template).upper() for template in templates}
+            blocks.extend("\n".join(packet) for packet in _event_packets(app, names))
     if subpacketizer and not channelized:
         blocks.append(
             "\n".join(
@@ -292,25 +317,32 @@ def emit_plugin_fragment(target_name: str, telemetry_source: str, subpacketizer:
     )
 
 
-def _runtime_files(telemetry_source: str, subpacketizer: bool) -> tuple[str, ...]:
+def _runtime_files(telemetry_source: str, subpacketizer: bool, decode_events: bool) -> tuple[str, ...]:
     channelized = _check_source(telemetry_source)
     files = [CHECKSUM_PROTOCOL]
-    if subpacketizer:
+    if subpacketizer or decode_events:
         files.append(SUBPACKETIZER)
-    elif channelized:
+    if channelized and not subpacketizer:
         files.append(CHANNEL_SPLITTER)
+    if decode_events:
+        files.append(EVENT_MESSAGE)
     return tuple(files)
 
 
-def _copy_runtime(output: Path, telemetry_source: str, subpacketizer: bool) -> None:
+def _copy_runtime(output: Path, telemetry_source: str, subpacketizer: bool, decode_events: bool) -> None:
     output.mkdir(parents=True, exist_ok=True)
-    for name in _runtime_files(telemetry_source, subpacketizer):
+    for name in _runtime_files(telemetry_source, subpacketizer, decode_events):
         with resources.as_file(RUNTIME / name) as source:
             shutil.copy2(source, output / name)
 
 
 def _manifest(
-    app: cfs.CfsApp, target_name: str, telemetry_source: str, subpacketizer: bool, dictionary: FprimeDictionary
+    app: cfs.CfsApp,
+    target_name: str,
+    telemetry_source: str,
+    subpacketizer: bool,
+    decode_events: bool,
+    dictionary: FprimeDictionary,
 ) -> dict:
     mids = {"command": app.command_mid}
     if _check_source(telemetry_source):
@@ -328,10 +360,11 @@ def _manifest(
         "function_code": app.function_code,
         "telemetry_source": telemetry_source,
         "telemetry_mode": "subpacketizer" if subpacketizer else "flat",
-        "minimum_cosmos_version": "6.10.0" if subpacketizer else "6.0.0",
+        "decoded_events": decode_events,
+        "minimum_cosmos_version": "6.10.0" if subpacketizer or decode_events else "6.0.0",
         "message_ids": {name: f"{mid:#06x}" for name, mid in mids.items()},
         "target_files": [f"targets/{target_name}", f"lib/{message_ids_file(target_name)}"],
-        "shared_files": [f"lib/{name}" for name in _runtime_files(telemetry_source, subpacketizer)],
+        "shared_files": [f"lib/{name}" for name in _runtime_files(telemetry_source, subpacketizer, decode_events)],
         "required_helpers": ["global_defs", "cfs_ccsds", "fsw_msg_id", "fsw_config_param"],
     }
 
@@ -378,12 +411,14 @@ def write_bundle(
     target_name: str | None = None,
     reserved_manifests: tuple[Path, ...] = (),
     subpacketizer: bool = False,
+    decode_events: bool = False,
 ) -> BundleArtifacts:
     target_name = (target_name or app.name).upper()
     if not TARGET_NAME.fullmatch(target_name):
         raise GeneratorError(f"Target name {target_name!r} must contain only letters, digits, and underscores")
     if not _check_source(telemetry_source) and not app.dictionary.packets:
         raise GeneratorError(f"{app.name}: telemetry source {PACKETIZER} needs a dictionary with telemetry packets")
+    decode_events = decode_events and app.events_mid is not None
     _check_reserved(app, target_name, telemetry_source, reserved_manifests)
     _check_packet_names(app)  # emit_telemetry checks too; here it fails before the commands are rendered
     # render everything first: a refused dictionary must not delete the previous bundle or leave a half-written one
@@ -391,12 +426,12 @@ def write_bundle(
         Path("targets", target_name, "target.txt"): emit_target(),
         Path("targets", target_name, "cmd_tlm", COMMANDS_FILE): emit_commands(app, target_name),
         Path("targets", target_name, "cmd_tlm", TELEMETRY_FILE): emit_telemetry(
-            app, target_name, telemetry_source, subpacketizer
+            app, target_name, telemetry_source, subpacketizer, decode_events
         ),
         Path("lib", message_ids_file(target_name)): emit_message_ids(app, target_name, telemetry_source),
         Path("plugin.fragment.txt"): emit_plugin_fragment(target_name, telemetry_source, subpacketizer),
         Path("manifest.json"): json.dumps(
-            _manifest(app, target_name, telemetry_source, subpacketizer, app.dictionary), indent=2
+            _manifest(app, target_name, telemetry_source, subpacketizer, decode_events, app.dictionary), indent=2
         )
         + "\n",
     }
@@ -405,7 +440,7 @@ def write_bundle(
         if not (output / "manifest.json").is_file():
             raise GeneratorError(f"{output} exists and is not a generated bundle; refusing to replace it")
         shutil.rmtree(output)
-    _copy_runtime(output / "lib", telemetry_source, subpacketizer)
+    _copy_runtime(output / "lib", telemetry_source, subpacketizer, decode_events)
     for relative, text in rendered.items():
         (output / relative).parent.mkdir(parents=True, exist_ok=True)
         (output / relative).write_text(text)
@@ -421,8 +456,15 @@ def build_bundle(
     packet_set_name: str | None = None,
     reserved_manifests: tuple[Path, ...] = (),
     subpacketizer: bool = False,
+    decode_events: bool = False,
 ) -> BundleArtifacts:
     dictionary = FprimeDictionary(dictionary_path, packet_set_name)
     return write_bundle(
-        cfs.cfs_app(dictionary), Path(output), telemetry_source, target_name, reserved_manifests, subpacketizer
+        cfs.cfs_app(dictionary),
+        Path(output),
+        telemetry_source,
+        target_name,
+        reserved_manifests,
+        subpacketizer,
+        decode_events,
     )
